@@ -293,6 +293,8 @@ impl XState {
                 self.atoms.motif_wm_hints,
                 self.atoms.net_wm_state,
                 self.atoms.wm_fullscreen,
+                self.atoms.wm_maximized_vert,
+                self.atoms.wm_maximized_horz,
                 self.atoms.moveresize,
             ],
         );
@@ -558,6 +560,12 @@ impl XState {
                         }
                         _ => {}
                     }
+                }
+                // Maximize is usually sent as the vert + horz pair in one message: act once.
+                if [prop1, prop2].iter().any(|p| {
+                    *p == self.atoms.wm_maximized_vert || *p == self.atoms.wm_maximized_horz
+                }) {
+                    server_state.set_maximized(e.window(), action);
                 }
             }
             x if x == self.atoms.active_win => {
@@ -905,6 +913,8 @@ xcb::atoms_struct! {
         wm_pid => b"_NET_WM_PID" only_if_exists = false,
         net_wm_state => b"_NET_WM_STATE" only_if_exists = false,
         wm_fullscreen => b"_NET_WM_STATE_FULLSCREEN" only_if_exists = false,
+        wm_maximized_vert => b"_NET_WM_STATE_MAXIMIZED_VERT" only_if_exists = false,
+        wm_maximized_horz => b"_NET_WM_STATE_MAXIMIZED_HORZ" only_if_exists = false,
         active_win => b"_NET_ACTIVE_WINDOW" only_if_exists = false,
         client_list => b"_NET_CLIENT_LIST" only_if_exists = false,
         supported => b"_NET_SUPPORTED" only_if_exists = false,
@@ -1280,6 +1290,39 @@ pub struct RealConnection {
 }
 
 impl RealConnection {
+    /// Add or remove `atoms` in a window's _NET_WM_STATE, keeping any other states it has.
+    fn update_net_wm_state(&self, window: x::Window, atoms: &[x::Atom], on: bool) {
+        let current: Vec<x::Atom> = self
+            .connection
+            .wait_for_reply(self.connection.send_request(&x::GetProperty {
+                delete: false,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                long_offset: 0,
+                long_length: 64,
+            }))
+            .map(|r| r.value::<x::Atom>().to_vec())
+            .unwrap_or_default();
+        let mut data: Vec<x::Atom> = current.into_iter().filter(|a| !atoms.contains(a)).collect();
+        if on {
+            data.extend_from_slice(atoms);
+        }
+
+        if let Err(e) = self
+            .connection
+            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
+                mode: x::PropMode::Replace,
+                window,
+                property: self.atoms.net_wm_state,
+                r#type: x::ATOM_ATOM,
+                data: &data,
+            })
+        {
+            warn!("Failed to update _NET_WM_STATE on {window:?} ({e})");
+        }
+    }
+
     fn new(connection: Rc<xcb::Connection>, atoms: Atoms) -> Self {
         Self {
             atoms,
@@ -1358,24 +1401,13 @@ impl XConnection for RealConnection {
     }
 
     fn set_fullscreen(&mut self, window: x::Window, fullscreen: bool) {
-        let data = if fullscreen {
-            std::slice::from_ref(&self.atoms.wm_fullscreen)
-        } else {
-            &[]
-        };
+        let atoms = [self.atoms.wm_fullscreen];
+        self.update_net_wm_state(window, &atoms, fullscreen);
+    }
 
-        if let Err(e) = self
-            .connection
-            .send_and_check_request(&x::ChangeProperty::<x::Atom> {
-                mode: x::PropMode::Replace,
-                window,
-                property: self.atoms.net_wm_state,
-                r#type: x::ATOM_ATOM,
-                data,
-            })
-        {
-            warn!("Failed to set fullscreen state on {window:?} ({e})");
-        }
+    fn set_maximized(&mut self, window: x::Window, maximized: bool) {
+        let atoms = [self.atoms.wm_maximized_vert, self.atoms.wm_maximized_horz];
+        self.update_net_wm_state(window, &atoms, maximized);
     }
 
     fn focus_window(&mut self, window: x::Window, output_name: Option<String>) {

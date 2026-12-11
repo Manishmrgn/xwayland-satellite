@@ -214,6 +214,8 @@ impl super::XConnection for FakeXConnection {
         self.window_mut(window).fullscreen = fullscreen;
     }
 
+    fn set_maximized(&mut self, _: xcb::x::Window, _: bool) {}
+
     #[track_caller]
     fn set_window_dims(&mut self, window: Window, state: super::PendingSurfaceState) -> bool {
         self.window_mut(window).dims = WindowDims {
